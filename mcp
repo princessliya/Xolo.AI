@@ -1,0 +1,212 @@
+// MCP Server: Sales Assistant (JavaScript, stdio transport)
+// Purpose: expose tools so your agent (Claude Desktop, Opal, Replit agents, etc.)
+// can upload a sales call transcript, analyze it with an LLM, and write results to HubSpot.
+//
+// Quick start:
+// 1) npm init -y && npm i @modelcontextprotocol/sdk zod axios
+// 2) Put this file as mcp-sales-assistant-server.js
+// 3) Set env vars (see below) and run: node mcp-sales-assistant-server.js
+// 4) In your MCP host (e.g., Claude Desktop), register this server via stdio command:
+//    node /absolute/path/mcp-sales-assistant-server.js
+//
+// Required ENV variables:
+//   OPENAI_API_KEY=sk-...
+//   HUBSPOT_TOKEN=pat-...            (HubSpot Private App token with notes.write, tasks.write, contacts.read)
+// Optional:
+//   PORTAL_ID=123456                 (not required; associations use object IDs)
+//   DEFAULT_FOLLOWUP_DAYS=2
+//   LOG_LEVEL=debug                  (info|debug)
+//
+// Tools exposed:
+//   1) analyze_transcript
+//      -> input: transcript_text, meeting_meta(optional)
+//      <- output: JSON (summary, sentiment, objections, risks, BANT, next_steps, email, lead_score)
+//   2) upload_transcript_to_hubspot
+//      -> input: transcript_text, contact_email, deal_id(optional), meeting_meta(optional)
+//      <- output: JSON { contactId, noteId, taskId, ai }
+//   3) ping
+//      -> input: none, returns "pong"
+
+import axios from "axios";
+import { z } from "zod";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/transport/stdio.js";
+
+const LOG_LEVEL = process.env.LOG_LEVEL || "info";
+const HS_BASE = "https://api.hubapi.com";
+
+const server = new Server(
+  { name: "sales-assistant-mcp", version: "0.1.0" },
+  { capabilities: { tools: {} } }
+);
+
+function log(...args) {
+  if (LOG_LEVEL === "debug") console.error("[DEBUG]", ...args);
+}
+
+// ====== TOOL: ping ======
+server.tool(
+  "ping",
+  {
+    description: "Health check for the MCP server.",
+    inputSchema: z.object({})
+  },
+  async () => ({ content: [{ type: "text", text: "pong" }] })
+);
+
+// ====== TOOL: analyze_transcript ======
+server.tool(
+  "analyze_transcript",
+  {
+    description:
+      "Analyze a sales call transcript: summary, sentiment, objections, risks, BANT, next steps, email draft, and lead score.",
+    inputSchema: z.object({
+      transcript_text: z.string().min(10, "Transcript seems too short"),
+      meeting_meta: z
+        .object({ topic: z.string().optional(), start_time: z.string().optional(), contact_name: z.string().optional() })
+        .optional()
+    })
+  },
+  async ({ transcript_text, meeting_meta }) => {
+    const ai = await analyzeWithLLM(transcript_text, meeting_meta || {});
+    return { content: [{ type: "json", json: ai }] };
+  }
+);
+
+// ====== TOOL: upload_transcript_to_hubspot ======
+server.tool(
+  "upload_transcript_to_hubspot",
+  {
+    description:
+      "Analyze transcript and create a HubSpot Note and Task associated to the contact (and deal if provided).",
+    inputSchema: z.object({
+      transcript_text: z.string().min(10),
+      contact_email: z.string().email(),
+      deal_id: z.string().optional(),
+      meeting_meta: z
+        .object({ topic: z.string().optional(), start_time: z.string().optional(), contact_name: z.string().optional() })
+        .optional()
+    })
+  },
+  async ({ transcript_text, contact_email, deal_id, meeting_meta }) => {
+    const ai = await analyzeWithLLM(transcript_text, meeting_meta || {});
+    const contactId = await ensureContact(contact_email, meeting_meta?.contact_name);
+    const noteId = await createNote(contactId, deal_id || null, ai, meeting_meta || {});
+    const taskId = await createFollowUpTask(contactId, deal_id || null, ai);
+    await updateSentiment(contactId, ai?.sentiment?.label, ai?.lead_score);
+    return { content: [{ type: "json", json: { contactId, noteId, taskId, ai } }] };
+  }
+);
+
+// ====== LLM analysis ======
+async function analyzeWithLLM(transcriptText, meetingMeta = {}) {
+  const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+  if (!OPENAI_API_KEY) throw new Error("OPENAI_API_KEY missing");
+  const sys = `You are a rigorous sales analyst. Return STRICT JSON matching this schema:\n{\n  "meeting_summary": "string",\n  "sentiment": {"label":"positive|neutral|negative","confidence":0-1},\n  "objections": ["string"],\n  "risks": ["string"],\n  "buying_roles": [{"name":"string","role":"decision_maker|influencer|user|unknown"}],\n  "qualification": {"budget":"string","authority":"string","need":"string","timeline":"string"},\n  "next_steps": [{"owner":"rep|buyer","action":"string","due_in_days": number}],\n  "lead_score": number,\n  "email": {"subject":"string","body_markdown":"string"}\n}`;
+  const user = `Meeting meta: ${JSON.stringify(meetingMeta)}\nTranscript:\n${transcriptText}`;
+
+  const resp = await axios.post(
+    "https://api.openai.com/v1/chat/completions",
+    {
+      model: "gpt-4o-mini",
+      response_format: { type: "json_object" },
+      temperature: 0.2,
+      messages: [
+        { role: "system", content: sys },
+        { role: "user", content: user }
+      ]
+    },
+    { headers: { Authorization: `Bearer ${OPENAI_API_KEY}` } }
+  );
+  const content = resp.data.choices?.[0]?.message?.content || "{}";
+  const parsed = JSON.parse(content);
+  log("LLM parsed:", parsed);
+  return parsed;
+}
+
+// ====== HubSpot helpers ======
+function hsHeaders() {
+  const HUBSPOT_TOKEN = process.env.HUBSPOT_TOKEN;
+  if (!HUBSPOT_TOKEN) throw new Error("HUBSPOT_TOKEN missing");
+  return { headers: { Authorization: `Bearer ${HUBSPOT_TOKEN}`, "Content-Type": "application/json" } };
+}
+
+async function ensureContact(email, name) {
+  const found = await searchContactByEmail(email);
+  if (found?.id) return found.id;
+  const props = { email };
+  if (name) {
+    const [firstname, ...rest] = name.split(" ");
+    props.firstname = firstname;
+    if (rest.length) props.lastname = rest.join(" ");
+  }
+  const r = await axios.post(`${HS_BASE}/crm/v3/objects/contacts`, { properties: props }, hsHeaders());
+  return r.data.id;
+}
+
+async function searchContactByEmail(email) {
+  const body = {
+    filterGroups: [{ filters: [{ propertyName: "email", operator: "EQ", value: email }] }],
+    properties: ["email", "firstname", "lastname"],
+    limit: 1
+  };
+  const r = await axios.post(`${HS_BASE}/crm/v3/objects/contacts/search`, body, hsHeaders());
+  return r.data?.results?.[0];
+}
+
+async function createNote(contactId, dealId, ai, meetingMeta) {
+  const md = renderNote(ai, meetingMeta);
+  const associations = [
+    { to: { id: String(contactId) }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 202 }] }
+  ];
+  if (dealId) {
+    associations.push({ to: { id: String(dealId) }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 214 }] });
+  }
+  const body = {
+    properties: { hs_timestamp: new Date().toISOString(), hs_note_body: md },
+    associations
+  };
+  const r = await axios.post(`${HS_BASE}/crm/v3/objects/notes`, body, hsHeaders());
+  return r.data.id;
+}
+
+async function createFollowUpTask(contactId, dealId, ai) {
+  const defaultDays = Number(process.env.DEFAULT_FOLLOWUP_DAYS || 2);
+  const next = (ai?.next_steps || [])[0] || { action: "Send recap email", due_in_days: defaultDays };
+  const due = new Date();
+  due.setDate(due.getDate() + (Number(next.due_in_days) || defaultDays));
+
+  const associations = [
+    { to: { id: String(contactId) }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 207 }] }
+  ];
+  if (dealId) associations.push({ to: { id: String(dealId) }, types: [{ associationCategory: "HUBSPOT_DEFINED", associationTypeId: 220 }] });
+
+  const body = {
+    properties: {
+      hs_task_subject: next.action,
+      hs_task_body: ai?.email?.body_markdown || "Send follow-up email with recap and next steps.",
+      hs_timestamp: due.toISOString(),
+      hs_task_priority: "HIGH"
+    },
+    associations
+  };
+  const r = await axios.post(`${HS_BASE}/crm/v3/objects/tasks`, body, hsHeaders());
+  return r.data.id;
+}
+
+async function updateSentiment(contactId, label, score) {
+  const properties = {};
+  if (label) properties.sentiment_last_call = label;
+  if (typeof score === "number") properties.lead_score_last_call = String(score);
+  if (!Object.keys(properties).length) return;
+  await axios.patch(`${HS_BASE}/crm/v3/objects/contacts/${contactId}`, { properties }, hsHeaders());
+}
+
+function renderNote(ai, meta) {
+  return `**Call summary (${meta?.topic || "Sales call"})**\n${ai.meeting_summary}\n\n**Sentiment:** ${ai?.sentiment?.label} (${Math.round((ai?.sentiment?.confidence || 0) * 100)}%)\n**Objections:**\n${(ai.objections || []).map((x) => `- ${x}`).join("\n") || "- None"}\n**Risks:**\n${(ai.risks || []).map((x) => `- ${x}`).join("\n") || "- None"}\n\n**Qualification (BANT):**\n- Budget: ${ai?.qualification?.budget}\n- Authority: ${ai?.qualification?.authority}\n- Need: ${ai?.qualification?.need}\n- Timeline: ${ai?.qualification?.timeline}\n\n**Next steps:**\n${(ai?.next_steps || []).map((s) => `- ${s.owner}: ${s.action} (due in ${s.due_in_days}d)`).join("\n")}\n\n**Draft email**\nSubject: ${ai?.email?.subject}\n---\n${ai?.email?.body_markdown}\n`;
+}
+
+// Start the MCP server over stdio
+const transport = new StdioServerTransport();
+await server.connect(transport);
+console.error("sales-assistant-mcp server started (stdio)");
